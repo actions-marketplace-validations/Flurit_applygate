@@ -2,6 +2,18 @@
 
 What to do when you upgrade from an earlier release. Every change is in [CHANGELOG.md](../CHANGELOG.md).
 
+## To v0.9.1
+
+Nothing to do when you come from v0.9.0. v0.9.1 is v0.9.0 built with Go 1.26.12, for three advisories in Go's `net/http` (GO-2026-7049, GO-2026-7051, GO-2026-7052); it changes no rule, verdict or default, and hooks, configs and trust carry over as they are. The plugin exception under v0.6.1 below holds here too. From a release before v0.9.0, read the section below as well.
+
+## To v0.9.0
+
+Two behaviours change. Check them if you restore state from archives or still have a file named after `seatbelt`. Hooks, configs and trust carry over as they are, and the plugin exception under v0.6.1 below holds here too.
+
+- **Unpacking a Terraform state file from an archive is judged as copying it is.** `tar -xzf`, `unzip` and `7z x` were judged only by whether the directory they extract into already held a state file. Now each state file in the archive is judged where it lands: blocked in a protected tier, asked about in the others. An archive applygate cannot read (written earlier in the same command, standard input, xz or zstd, too large) extracted into a directory with Terraform configuration is asked about. Listing an archive and archives without a state file are unchanged ([limits.md](limits.md#state-files)).
+- **`.seatbelt.yaml`, `~/.config/seatbelt/config.yaml` and `~/.local/state/seatbelt/decisions.jsonl` are no longer read.** A repository with only `.seatbelt.yaml` now counts as one with no config. Rename it to `.applygate.yaml` and run `applygate trust` ([From seatbelt](#from-seatbelt)); `explain`, `doctor` and `apply` print a note when they find the old file.
+- **Nothing to do for the boundary steps.** `applygate doctor --boundary` and `scan --boundary` print more, below the level; exit codes, levels and checks are as before, so a script that reads them is not affected.
+
 ## To v0.8.0
 
 One default changes. Nothing needs doing unless you want the earlier rule in repositories that have no config. Hooks, configs and trust carry over as they are, and the plugin exception under v0.6.1 below holds here too.
@@ -79,9 +91,9 @@ From v0.3 or earlier, also:
 
 This project was called seatbelt until 2026-10-29. The word already names Apple's macOS sandbox in the Claude Code and Codex documentation, and other agent-guardrail products use it, so the name was confusing for exactly the people this tool is for. v0.2.0 was the first release as applygate. For an existing install:
 
-- the repository config is `.applygate.yaml` (a `.seatbelt.yaml` is still read, with a note from `doctor`; rename it);
+- the repository config is `.applygate.yaml` (a `.seatbelt.yaml` is no longer read: `explain`, `doctor` and `apply` note one that has no `.applygate.yaml` beside it, and until it is renamed and trusted the repository counts as one with no config);
 - hook entries become `applygate hook claude` / `applygate hook codex` (`applygate hook install` rewrites them; the `seatbelt` compatibility binary shipped with v0.2 to v0.5 and is gone in v0.6.0, so run `applygate hook install` before upgrading; `applygate doctor` flags a hook entry that still calls it);
-- the user config and the decision log move to `~/.config/applygate/` and `~/.local/state/applygate/` (existing files at the old paths are used until a new one exists);
+- the user config and the decision log move to `~/.config/applygate/` and `~/.local/state/applygate/` (files at the old paths are no longer used: copy the config over, and the old log's history is not read);
 - installer variables are `APPLYGATE_VERSION`, `APPLYGATE_INSTALL_DIR` and `APPLYGATE_VERIFY_SIGNATURE` (the `SEATBELT_*` names were honoured until v0.5; v0.6.0 reads only the `APPLYGATE_*` names).
 
 Release tags v0.1.0 to v0.1.4 and the records under `review/` keep the old name where they describe those builds.

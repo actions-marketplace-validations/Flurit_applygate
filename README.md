@@ -9,6 +9,7 @@
 - **What it does:** before an AI coding agent runs a command, applygate checks it and answers **allow**, **ask** or **block**, with a reason the agent can act on. It covers Terraform, OpenTofu and Terragrunt, and the aws, gcloud, az, kubectl and helm CLIs.
 - **Who it is for:** teams that let Claude Code, Codex or another coding agent work in infrastructure repositories.
 - **How:** it runs on your machine as the agent's pre-tool-call hook. Fixed rules decide, with no model involved by default, and nothing leaves your machine.
+- **No agents?** The same plan check runs in CI as a GitHub Action and comments on the pull request when a plan would destroy or replace a database. [See it on a demo pull request](https://github.com/Flurit/applygate-demo/pull/1), or [set it up](#beyond-agents).
 - **What it is not:** a sandbox. It catches mistakes and most injected instructions, but an agent that is set on getting around it and holds credentials that can write can still do damage. [What it does not protect against](#what-it-does-not-protect-against).
 
 applygate is pre-1.0, for macOS and Linux.
@@ -32,6 +33,15 @@ applygate check "terraform -chdir=envs/prod destroy"
 - **Two config files.** `.applygate.yaml` lists the repository's environments; commit it so your team shares it. It can only add protection, and after every edit a person runs `applygate trust`, so an agent cannot quietly relabel production. Your own settings, such as observe or enforce, live in `~/.config/applygate/config.yaml`.
 - **It starts in observe mode.** It logs what it would block and blocks nothing. That includes an agent editing or removing applygate itself, so try it where that is acceptable.
 - **Then turn it on.** After a few days, `applygate report` shows what it would have stopped and `applygate suggest` proposes environments and tiers. Set `mode: enforce` in your user config and run `applygate doctor`.
+
+**Claude Code only? Install it as a plugin** instead of the hook `init` writes:
+
+```bash
+claude plugin marketplace add Flurit/applygate
+claude plugin install applygate@applygate --scope project
+```
+
+The plugin uses the `applygate` on your PATH, or downloads the release it pins and checks it against a committed sha256. Unlike `init`, it enforces from the first session unless your user config says `mode: observe`. [plugin/claude-code](plugin/claude-code) has the details.
 
 ## What it decides
 
@@ -113,14 +123,21 @@ Known gaps are in [docs/limits.md](docs/limits.md), and what has been tested liv
 
 **From your terminal,** `applygate apply tfplan` judges a saved plan the way the hooks do, then runs `terraform apply` (or `tofu`). On an ask you confirm by typing the environment's name.
 
-**In CI,** the same plan check runs between `plan -out` and `apply`, as a GitHub Action or a Terragrunt `before_hook`. From v0.6.2 the Action can also write its verdict on the pull request ([docs/ci.md](docs/ci.md)):
+**In CI,** the same plan check runs between `plan -out` and `apply`, as a GitHub Action or a Terragrunt `before_hook`, and needs no agent. The Action can also write its verdict on the pull request ([docs/ci.md](docs/ci.md)):
 
 ```yaml
-- uses: Flurit/applygate@v0.8.0
+- uses: Flurit/applygate@v0.9.1
   with:
     plan: tfplan
     working-directory: envs/prod
+    comment: true   # needs permissions: pull-requests: write
 ```
+
+<p align="center">
+  <a href="https://github.com/Flurit/applygate-demo/pull/1"><img src="docs/assets/pr-comment.png" alt="The applygate comment on a pull request that turns on storage encryption: block, because the plan replaces the orders database and deletes its automated backups" width="720"></a>
+</p>
+
+That comment is on [a demo pull request](https://github.com/Flurit/applygate-demo/pull/1) that turns on `storage_encrypted` for a database, a change Terraform can only make by replacing it.
 
 ## Model judge (optional)
 
@@ -136,13 +153,14 @@ applygate makes no network calls by default, and logs decisions locally with sec
 - [Install](docs/install.md): installer, Homebrew, Go, signature checks, the Claude Code plugin
 - [Configuration](docs/config.md) and [policy rules](docs/policy.md)
 - [Commands](docs/commands.md), [scan](docs/scan.md)
-- [Agents](docs/hosts.md), [MCP servers](docs/mcp.md), [CI](docs/ci.md)
-- [Limits](docs/limits.md), [threat model](docs/threat-model.md), [what has been tested](docs/capabilities.md)
+- [Agents](docs/hosts.md), [MCP servers](docs/mcp.md), [CI](docs/ci.md), [running alongside dcg](docs/alongside-dcg.md)
+- [Limits](docs/limits.md), [ways past it found so far](docs/bypasses.md), [threat model](docs/threat-model.md), [what has been tested](docs/capabilities.md)
+- [What 175 bypasses taught us](https://flurit.ai/blog/stop-ai-agents-terraform-destroy?utm_source=applygate&utm_medium=oss&utm_campaign=readme): why a list of dangerous commands is not enough, on the Flurit blog
 - [Upgrading from an earlier release](docs/upgrading.md), [changelog](CHANGELOG.md), [roadmap](docs/roadmap.md)
 
 ## Contributing
 
-The easiest way in is a scenario: a command or plan that applygate gets wrong, added to the pack with the verdict it should get ([CONTRIBUTING.md](CONTRIBUTING.md)). Questions go in [Discussions](https://github.com/Flurit/applygate/discussions). If you find a way around the guard, report it privately as [SECURITY.md](SECURITY.md) describes, not in a public issue.
+The easiest way in is a scenario: a command or plan that applygate gets wrong, added to the pack with the verdict it should get ([CONTRIBUTING.md](CONTRIBUTING.md)). Questions go in [Discussions](https://github.com/Flurit/applygate/discussions). If you find a way around the guard, report it privately as [SECURITY.md](SECURITY.md) describes, not in a public issue; [docs/bypasses.md](docs/bypasses.md) lists those found so far and how to look for one.
 
 ## License
 

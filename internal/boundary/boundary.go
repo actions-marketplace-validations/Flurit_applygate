@@ -1,4 +1,4 @@
-package main
+package boundary
 
 import (
 	"encoding/json"
@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/Flurit/applygate/internal/config"
+	"github.com/Flurit/applygate/internal/hostinstall"
 )
 
 // applygate doctor --boundary says which assurance level this machine
@@ -27,7 +28,9 @@ import (
 
 var assuranceLevels = []string{"L0", "L1", "L2", "L3"}
 
-func levelNum(l string) int {
+// Level is the number of an assurance level named L0 to L3, or -1 for any
+// other text.
+func Level(l string) int {
 	for i, n := range assuranceLevels {
 		if strings.EqualFold(l, n) {
 			return i
@@ -86,10 +89,10 @@ func evalBoundaryWith(cfg *config.Config, audit bool) *boundaryResult {
 		r.addStep(1, "not verified", stepManagedInstall, "", "no managed install: the agent's user can change the hook, the config and the binary (sudo applygate install --managed --exclusive, docs/managed.md)")
 	} else {
 		bad := 0
-		doctorManaged(func(ok bool, f string, a ...any) {
+		hostinstall.DoctorManaged(func(ok bool, f string, a ...any) {
 			if !ok {
 				bad++
-				// f is one of doctorManaged's own format strings.
+				// f is one of hostinstall.DoctorManaged's own format strings.
 				if strings.Contains(f, "can be replaced by your user") {
 					r.addStep(1, "FAIL", stepAgentCLI, fmt.Sprint(a[0]), f, a...)
 				} else {
@@ -258,7 +261,9 @@ func sandboxState() (string, string) {
 	return "none", "no host sandbox found in Claude Code's managed settings; Codex sandbox modes are not checked"
 }
 
-func cmdDoctorBoundary(args []string, stdout, stderr io.Writer) int {
+// Doctor is applygate doctor --boundary: it prints the level this machine
+// reaches and the checks behind it, and returns the exit code.
+func Doctor(args []string, stdout, stderr io.Writer) int {
 	wd, _ := os.Getwd()
 	cfg, err := config.Load(config.UserPath(), wd)
 	if err != nil {
@@ -278,7 +283,7 @@ func cmdDoctorBoundary(args []string, stdout, stderr io.Writer) int {
 			return 2
 		}
 	}
-	if require != "" && levelNum(require) < 0 {
+	if require != "" && Level(require) < 0 {
 		fmt.Fprintf(stderr, "applygate: assurance level %q is not one of L0, L1, L2, L3\n", require)
 		return 2
 	}
@@ -303,7 +308,7 @@ func cmdDoctorBoundary(args []string, stdout, stderr io.Writer) int {
 		fmt.Fprintln(stdout)
 		s.Render(stdout, "", home)
 	}
-	if require != "" && r.reached < levelNum(require) {
+	if require != "" && r.reached < Level(require) {
 		fmt.Fprintf(stdout, "\nRequired level %s not reached.\n", strings.ToUpper(require))
 		return 1
 	}
