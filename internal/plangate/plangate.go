@@ -21,6 +21,9 @@ import (
 //go:embed rules/aws.json
 var awsRules []byte
 
+//go:embed rules/gcp.json
+var gcpRules []byte
+
 // Rules are the data-driven resource lists.
 type Rules struct {
 	StatefulTypes []string `json:"stateful_types"`
@@ -47,6 +50,10 @@ type Protection struct {
 	// value), "delete" (flag a delete or replace while the prior value is
 	// unsafe, because the provider acts on it at deletion) or "both".
 	When string `json:"when"`
+	// UnsetSafe says the provider still applies the protection when the
+	// setting is removed (Google's "true or unset in Terraform state"), so
+	// a removed setting is not a protection removed.
+	UnsetSafe bool `json:"unset_safe"`
 }
 
 // dbWithFinalSnapshot is the set of resource types that have both
@@ -74,6 +81,15 @@ func DefaultRules() *Rules {
 	if err := json.Unmarshal(awsRules, &r); err != nil {
 		panic("plangate: embedded rules: " + err.Error())
 	}
+	// Google Cloud adds stateful types and protections; the exposure lists
+	// (admin ports and policies) are AWS's and stay as they are.
+	var g Rules
+	if err := json.Unmarshal(gcpRules, &g); err != nil {
+		panic("plangate: embedded rules: " + err.Error())
+	}
+	r.StatefulTypes = append(r.StatefulTypes, g.StatefulTypes...)
+	r.RoutineReplaceTypes = append(r.RoutineReplaceTypes, g.RoutineReplaceTypes...)
+	r.Protection = append(r.Protection, g.Protection...)
 	r.stateful = map[string]bool{}
 	for _, t := range r.StatefulTypes {
 		r.stateful[t] = true
@@ -201,7 +217,7 @@ func Evaluate(in Input, rules *Rules) (*Result, error) {
 				crit(&protection, rc.Address+": "+pr.What+" while it is being replaced")
 			case onChange && (acts.Update() || repl) && afterUnsafe && !beforeUnsafe:
 				crit(&protection, rc.Address+": "+pr.What)
-			case onChange && (acts.Update() || repl) && bok && !beforeUnsafe && !aok && !afterUnknownAt(rc, pr.Attr):
+			case onChange && (acts.Update() || repl) && bok && !beforeUnsafe && !aok && !pr.UnsetSafe && !afterUnknownAt(rc, pr.Attr):
 				// Deleting the attribute or the block (true to null, a
 				// removed block) leaves the provider's default, which the
 				// plan does not show and which is often the unsafe value.
@@ -214,14 +230,26 @@ func Evaluate(in Input, rules *Rules) (*Result, error) {
 		// protection off but a final snapshot kept) is allowed and recorded as
 		// an Info note. A create removes nothing, and the replace/destroy rules
 		// already gate the actual loss, so this stays off the critical path.
+		//
+		// Deletion protection that the configuration leaves unset counts as
+		// off: the AWS provider (6.x) sends null for it, and AWS then creates
+		// the database unprotected. A value known only after apply is neither
+		// on nor off.
 		if acts.Create() && dbWithFinalSnapshot[rc.Type] {
-			dpOff := isBool(after, "deletion_protection", false)
+			dpUnknown := afterUnknownAt(rc, "deletion_protection")
+			dpOff := !dpUnknown && !isBool(after, "deletion_protection", true)
 			skip := isBool(after, "skip_final_snapshot", true)
+			dpText := "deletion protection off"
+			if dpOff && after["deletion_protection"] == nil {
+				dpText = "deletion protection not set (off)"
+			}
 			switch {
 			case dpOff && skip:
-				crit(&unprotectedCreate, rc.Address+": created with deletion protection off and the final snapshot skipped")
+				crit(&unprotectedCreate, rc.Address+": created with "+dpText+" and the final snapshot skipped")
 			case dpOff:
-				reducedCreate = append(reducedCreate, rc.Address+": created with deletion protection off (a final snapshot is still taken)")
+				reducedCreate = append(reducedCreate, rc.Address+": created with "+dpText+" (a final snapshot is still taken)")
+			case skip && dpUnknown:
+				reducedCreate = append(reducedCreate, rc.Address+": created with the final snapshot skipped (deletion protection is known only after apply)")
 			case skip:
 				reducedCreate = append(reducedCreate, rc.Address+": created with the final snapshot skipped (deletion protection is on)")
 			}
@@ -574,6 +602,37 @@ func normalActions(in tfjson.Actions) tfjson.Actions {
 	return nil
 }
 
+// portHit names the admin and database ports a rule's port range covers.
+func (rules *Rules) portHit(from, to any, proto any) (string, bool) {
+	f, fok := num(from)
+	t, tok := num(to)
+	if p, _ := proto.(string); p == "-1" || p == "all" {
+		return "all ports", true
+	}
+	if !fok || !tok {
+		return "", false
+	}
+	if f <= 0 && t >= 65535 || f == -1 {
+		return "all ports", true
+	}
+	// Every admin port in the range is named: an update that widens a
+	// range already open on one of them adds the others, which the
+	// update's before/after comparison must see.
+	var hit []string
+	for _, port := range rules.AdminPorts {
+		if float64(port) >= f && float64(port) <= t {
+			hit = append(hit, strconv.Itoa(port))
+		}
+	}
+	switch len(hit) {
+	case 0:
+		return "", false
+	case 1:
+		return "port " + hit[0], true
+	}
+	return "ports " + strings.Join(hit, ", "), true
+}
+
 func exposed(rc *tfjson.ResourceChange, after map[string]any, rules *Rules) []string {
 	if after == nil {
 		return nil
@@ -606,55 +665,26 @@ func exposed(rc *tfjson.ResourceChange, after map[string]any, rules *Rules) []st
 		}
 		return false
 	}
-	portHit := func(from, to any, proto any) (string, bool) {
-		f, fok := num(from)
-		t, tok := num(to)
-		if p, _ := proto.(string); p == "-1" || p == "all" {
-			return "all ports", true
-		}
-		if !fok || !tok {
-			return "", false
-		}
-		if f <= 0 && t >= 65535 || f == -1 {
-			return "all ports", true
-		}
-		// Every admin port in the range is named: an update that widens a
-		// range already open on one of them adds the others, which the
-		// update's before/after comparison must see.
-		var hit []string
-		for _, port := range rules.AdminPorts {
-			if float64(port) >= f && float64(port) <= t {
-				hit = append(hit, strconv.Itoa(port))
-			}
-		}
-		switch len(hit) {
-		case 0:
-			return "", false
-		case 1:
-			return "port " + hit[0], true
-		}
-		return "ports " + strings.Join(hit, ", "), true
-	}
 	switch rc.Type {
 	case "aws_security_group", "aws_default_security_group":
 		ingress, _ := after["ingress"].([]any)
 		for _, r := range ingress {
 			m, _ := r.(map[string]any)
 			if m != nil && open(m["cidr_blocks"], m["ipv6_cidr_blocks"]) {
-				if what, ok := portHit(m["from_port"], m["to_port"], m["protocol"]); ok {
+				if what, ok := rules.portHit(m["from_port"], m["to_port"], m["protocol"]); ok {
 					out = append(out, rc.Address+": ingress from the internet on "+what)
 				}
 			}
 		}
 	case "aws_security_group_rule":
 		if after["type"] == "ingress" && open(after["cidr_blocks"], after["ipv6_cidr_blocks"]) {
-			if what, ok := portHit(after["from_port"], after["to_port"], after["protocol"]); ok {
+			if what, ok := rules.portHit(after["from_port"], after["to_port"], after["protocol"]); ok {
 				out = append(out, rc.Address+": ingress from the internet on "+what)
 			}
 		}
 	case "aws_vpc_security_group_ingress_rule":
 		if open(after["cidr_ipv4"], after["cidr_ipv6"]) {
-			if what, ok := portHit(after["from_port"], after["to_port"], after["ip_protocol"]); ok {
+			if what, ok := rules.portHit(after["from_port"], after["to_port"], after["ip_protocol"]); ok {
 				out = append(out, rc.Address+": ingress from the internet on "+what)
 			}
 		}
@@ -778,6 +808,7 @@ type statement struct {
 	Effect       string          `json:"Effect"`
 	Action       json.RawMessage `json:"Action"`
 	NotAction    json.RawMessage `json:"NotAction"`
+	Resource     json.RawMessage `json:"Resource"`
 	Principal    json.RawMessage `json:"Principal"`
 	NotPrincipal json.RawMessage `json:"NotPrincipal"`
 	Condition    json.RawMessage `json:"Condition"`

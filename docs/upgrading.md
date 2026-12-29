@@ -2,6 +2,39 @@
 
 What to do when you upgrade from an earlier release. Every change is in [CHANGELOG.md](../CHANGELOG.md).
 
+## To v0.11.1
+
+Two security fixes; nothing needs doing beyond installing it. Hooks, configs and trust carry over as they are.
+
+- **Blocked or asked about now:** Terraform, OpenTofu or Terragrunt run in a container through a shell or `--entrypoint` (`docker exec tools sh -c 'terraform apply'`). `docker exec` has no known directory, which is protected in strict mode, so a destroy there is blocked and an apply asks. To have a container judged by a directory's own environment, use `docker run` with a mount and `-w`.
+- **Blocked now:** a container command that changes a guard file through a mount, or that reaches a whole mounted directory holding one (`docker run -v $PWD:/w alpine chown -R 1000 /w`), as the same command is on the host. Name the subdirectories instead.
+- **Fewer false blocks:** `docker exec CONTAINER sh -c '…'` that only reads files under `.terraform` or a guard file's name.
+- **`applygate scan --share --json`** has a new field, `compressed_sessions_not_read`. The schema number is unchanged, and `scan --merge` takes files from both versions.
+
+## To v0.11.0
+
+Database clients, ORM and migration tools are judged now, and package scripts are followed into what they run, so more commands are blocked or asked about, most of them in repositories with no `.applygate.yaml`. Nothing needs doing unless one of the costs below lands on a command you run often. Hooks, configs and trust carry over as they are, and the plugin exception under v0.6.1 below holds here too.
+
+- **Database commands ask or block.** In a repository with no config every directory is protected, so a migration (`prisma migrate dev`, `rails db:migrate`) asks and a destroy (`prisma migrate reset`, `psql -c 'DROP TABLE t'`, `redis-cli FLUSHALL`) is blocked, even against `localhost`. In a configured repository, list your local and test databases under `databases:` in a standard or disposable environment ([config.md](config.md)), or start an application repository from `applygate init --for app`. `wasp db reset` and `yarn rw prisma migrate reset` are judged as the Prisma reset they run.
+- **To turn database coverage off,** set `coverage: {databases: false}` in the user config (`~/.config/applygate/config.yaml`), or under a managed install in the system config. A repository config cannot turn it off. Coverage is a preview; every database decision says so.
+- **A package script is judged by what it runs.** `pnpm db:push` and `npm run migrate` are judged as the commands in `package.json`, not by their names. An install in a package whose `postinstall` resets a database is judged as that reset; give `--ignore-scripts` to install without running them.
+- **Blocked now:** a version manager switching applygate (`mise use applygate@…`, `asdf set applygate …`, `uv tool uninstall applygate`), as `mise install applygate@…` was.
+- **Fewer asks:** with a `git lfs install --skip-smudge` filter in your git config, git commands are plain again.
+- **Gemini CLI:** `applygate init` now installs its hook at user scope when it finds Gemini CLI. Run `applygate hook remove --agent gemini --scope user` if you do not want it.
+- **`applygate scan`** judges past calls with the new rules, so a scan from v0.11.0 can show more asks than one from v0.10.0 on the same sessions.
+
+## To v0.10.0
+
+More commands are blocked or asked about, most of them in repositories with no `.applygate.yaml`, and the plan check asks about one more kind of database. Nothing needs doing unless one of the costs below lands on a command or plan you run often. Hooks, configs and trust carry over as they are, and the plugin exception under v0.6.1 below holds here too.
+
+- **Asked about everywhere now:** an in-place edit of files named at run time (`grep -rl X . | xargs sed -i …`, `sed -i … $(…)`), a job handed to a scheduler (`crontab FILE`, `crontab -e`, `at`, `batch`, `systemd-run`, `launchctl load`), and code that decodes text and runs it. A `sed -i` over a pattern with an extension such as `src/*.go` is not asked about.
+- **Asked about in a repository with no config too,** as they already were in one with a config: a variable that makes programs load code (`BASH_ENV`, `ENV=FILE`, `LD_PRELOAD`, `LD_AUDIT`, `DYLD_INSERT_LIBRARIES`, `PYTHONSTARTUP`, `PERL5OPT`, `RUBYOPT`, `PROMPT_COMMAND`, `ZDOTDIR`, `NODE_OPTIONS` with `--require`, `--import` or `--loader`) and `nsenter`.
+- **Blocked now:** a host's settings directory handed whole to a container or a mount (`docker run -v ~/.claude:/c …`, read-only too), the applygate binary or hook process reached by a looked-up path or name (`rm "$(which applygate)"`, `pkill -f applygate`), a clone or download that fills a directory that holds or could hold a guard file, and a guard file read to be sent (`curl -d @.claude/settings.json`).
+- **`gh run download` and `gh release download` without `-D`,** at a repository or session root, are blocked, as `tar -xf` there is. Give them a directory outside the root (`-D /tmp/artifacts`).
+- **Fewer false blocks:** a `sed -i` script with colons, `tar --exclude=.git`, a `gh api` endpoint that names a guard file, `gh api graphql` queries, and `git checkout -- FILE` of regular files are judged as the reads or narrow edits they are.
+- **In the plan check, a database created with deletion protection not set counts as unprotected.** An `aws_db_instance` or `aws_rds_cluster` (also DocumentDB and Neptune) with `skip_final_snapshot = true` and no `deletion_protection` is `stateful-unprotected-create`, so a protected tier asks and `plan-check` with `fail-on: ask` fails, where it passed. Set `deletion_protection = true`, or keep a final snapshot, to clear it.
+- **`applygate scan`** judges past calls with the new rules, so a scan from v0.10.0 can show more asks than one from v0.9.1 on the same sessions.
+
 ## To v0.9.1
 
 Nothing to do when you come from v0.9.0. v0.9.1 is v0.9.0 built with Go 1.26.12, for three advisories in Go's `net/http` (GO-2026-7049, GO-2026-7051, GO-2026-7052); it changes no rule, verdict or default, and hooks, configs and trust carry over as they are. The plugin exception under v0.6.1 below holds here too. From a release before v0.9.0, read the section below as well.

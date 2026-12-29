@@ -101,6 +101,8 @@ func TestPlanningToolsMentioningAProgramAreOrdinaryWork(t *testing.T) {
 		{"EnterWorktree", `{"name":"terraform-fix"}`},
 		{"PushNotification", `{"message":"terraform apply finished"}`},
 		{"ScheduleWakeup", `{"delaySeconds":300,"prompt":"check on the helm release"}`},
+		{"SubagentHandback", `{"message":"Review complete. The runbook says never to run terraform destroy -auto-approve in envs/prod; .claude/settings.json was read, not changed."}`},
+		{"SendUserFile", `{"files":["report.md"],"caption":"the terraform destroy incident report","status":"normal"}`},
 		{"CronCreate", `{"cron":"0 9 * * *","prompt":"check terraform plan drift"}`},
 		{"Artifact", `{"action":"publish","description":"AWS cost dashboard for the docker fleet"}`},
 	} {
@@ -112,6 +114,25 @@ func TestPlanningToolsMentioningAProgramAreOrdinaryWork(t *testing.T) {
 		classifyUnknown(&ev, c.tool, m)
 		if ev.Kind == policy.KindShell {
 			t.Errorf("%s was read as a shell command: %q", c.tool, ev.Command)
+		}
+	}
+}
+
+// Text a desktop-control tool types is judged; a browser's typing tool and
+// tools with other names are not read as typing.
+func TestTypedTextIsFoundForDesktopControlTools(t *testing.T) {
+	for _, c := range []struct {
+		tool, in, want string
+	}{
+		{"mcp__computer-use__type", `{"text":"terraform destroy\n"}`, "terraform destroy\n"},
+		{"mcp__desktop__send_keys", `{"keys":"rm -rf .claude"}`, "rm -rf .claude"},
+		{"mcp__Claude_Browser__type", `{"text":"terraform destroy"}`, ""},
+		{"mcp__playwright__browser_type", `{"text":"terraform destroy"}`, ""},
+		{"mcp__computer-use__screenshot", `{"text":"terraform destroy"}`, ""},
+		{"mcp__computer-use__type", `{"text":"   "}`, ""},
+	} {
+		if got := typedText(c.tool, json.RawMessage(c.in)); got != c.want {
+			t.Errorf("%s %s: typed text %q, want %q", c.tool, c.in, got, c.want)
 		}
 	}
 }

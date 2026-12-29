@@ -34,8 +34,8 @@ The analyzer parses the command as bash and walks it in order.
 - development-environment runners: `direnv exec`, `mise`/`rtx exec`, `asdf exec`, `devbox run`, `nix develop|shell -c`, `nix-shell --run`;
 - wrappers listed under `wrappers:` in the config;
 - here-documents and here-strings, and pipes into a shell;
-- `sudo`, `env` (including `-C` and `-S`), `timeout`, `nice`, `nohup`, `xargs`, `watch`, `find -exec`, `ssh`, `docker run <terraform image>`;
-- Makefile recipes and readable shell scripts.
+- `sudo`, `env` (including `-C` and `-S`), `timeout`, `nice`, `nohup`, `xargs`, `watch`, `find -exec`, `ssh`, `docker run <terraform image>`, and Terraform started in a container by a shell, a wrapper or `--entrypoint`;
+- Makefile recipes, package scripts (`npm run`, `pnpm`, `yarn`, `bun run`, and the install scripts an install runs) and readable shell scripts.
 
 **Commands that programs run through their own options** are analyzed too: git aliases and `rebase -x`, `ssh -o ProxyCommand`, `flock -c`, `su -c`, `conda run`, `nix run`, `env -S`.
 
@@ -133,7 +133,7 @@ A git command is plain only when everything git reads on its own is known to run
 - **Config files.**
   - The files read are the system config (`/etc/gitconfig`, the Homebrew and Xcode copies), the global one (`~/.gitconfig`, `$XDG_CONFIG_HOME/git/config`, or `GIT_CONFIG_GLOBAL`), each repository's `config` and `config.worktree`, and every file they `include`.
   - Every key in them must be on a safe list (`user.*`, `color.*`, `core.autocrlf`, `remote.*.url` to a network URL, `branch.*`, `pull.rebase` and so on).
-  - The keys that name a program pass only with a known one: `core.editor` and `sequence.editor` an editor, `core.pager` and `pager.*` a pager, `gpg.program` gpg or `ssh-keygen`, `credential.helper` one of git's own helpers, GitHub CLI's or Git Credential Manager (checked for commands that reach a remote only), `filter.lfs.*` Git LFS.
+  - The keys that name a program pass only with a known one: `core.editor` and `sequence.editor` an editor, `core.pager` and `pager.*` a pager, `gpg.program` gpg or `ssh-keygen`, `credential.helper` one of git's own helpers, GitHub CLI's or Git Credential Manager (checked for commands that reach a remote only), `filter.lfs.*` the values `git lfs install` writes, with or without `--skip-smudge`.
   - An unknown key asks, so a key that runs a command cannot pass by being missing from a list.
 - **Environment.** Git variables in the agent's own environment that name a program or another git directory (`GIT_DIR`, `GIT_SSH_COMMAND`, `GIT_CONFIG_PARAMETERS`, …) are not plain.
 - **Remotes.**
@@ -169,6 +169,24 @@ Some MCP tools type input into a shell that keeps running between calls: iTerm's
 - Input that defines shell state is tampering in every tier: an alias, a function, `hash`, `export`, a bare assignment, `shopt`, `setopt`, `source`, `eval` and other state builtins. The next call is judged on its own and would run what this one left.
 - Every input to such a shell is judged as protected, since an earlier input may have changed its directory.
 - A terraform call there that may start providers is not plain.
+
+#### Databases
+
+Database coverage is a preview, on by default; `coverage: {databases: false}` in the user config turns it off ([config.md](config.md)), and database tools are then judged as any other program.
+
+Database clients, ORM and migration tools and hosted-database CLIs get a class from what they would do to the data. They are reached directly or through a runner: `npx`, `bunx`, `pnpm dlx`/`exec`, `yarn`, `npm exec`, `bundle exec`, `python manage.py`, `python -m`.
+
+| Class | Examples |
+|---|---|
+| destroy | SQL `DROP TABLE`/`DATABASE`/`SCHEMA`, `ALTER … DROP COLUMN`, `TRUNCATE`, `DELETE` or `UPDATE` with no `WHERE` (or `WHERE true`, `WHERE 1=1`); `dropdb`, `pg_restore --clean`, `mysqladmin drop`, `mongorestore --drop`; `prisma migrate reset`, `prisma db push --accept-data-loss` or `--force-reset`; `wasp db reset`; `drizzle-kit push --force`; `rails db:drop`, `db:reset`, `db:schema:load`, `db:rollback`; `manage.py flush`, `migrate APP zero`; `typeorm schema:sync`; `supabase db reset --linked`; Mongo `dropDatabase()`, `.drop()`, `deleteMany({})`; Redis `FLUSHALL`, `FLUSHDB`; sqlite3 `.restore`; `railway volume delete` |
+| mutating | other writes: `INSERT`, `UPDATE … WHERE`, `CREATE`; migrations (`prisma migrate deploy`/`dev`, `wasp db migrate-dev`, `rails db:migrate`, `manage.py migrate`, `alembic upgrade`, `flyway migrate` and others); `prisma db push`; seeds and studios |
+| dynamic | SQL the hook cannot read: an interactive prompt, a query built from `$(…)` or a variable, SQL on stdin it cannot see, `EXECUTE` and `CALL`, psql `\gexec`, `\!`, `\e` and `COPY … PROGRAM`, a pager or `-o |cmd`, an included file it cannot read or that an earlier step wrote; Mongo code that loads modules or touches `process`; Redis `EVAL`, `FUNCTION`, `--pipe`; `rails dbconsole`, `manage.py dbshell` |
+| read-only | queries, `\d` and other read metas, `prisma generate`, `drizzle-kit generate`, `redis-cli GET` and other read commands |
+
+- **SQL is scanned, not parsed.** The scanner splits statements on `;`, skips comments and strings (MySQL `/*! … */` comments are read, since MySQL runs them), reads dollar-quoted bodies, and reads the bodies of `DO`, `CREATE FUNCTION`, `PREPARE` and `EXECUTE` blocks, strings included. A statement counts as its worst part.
+- **Files it reads:** `-f`, `--file`, `-init`, `source`, `\i`, `.read` and `prisma db execute --file`, up to 4 MiB each, following includes four deep.
+- **The tier is the most protected of the directory's and the database's.** The database comes from the command line, the tool's configuration, its variables and its `.env` files, matched against `databases:` and name hints (step 4).
+- **A package script is judged by what it runs** when its `package.json` can be read. One that cannot be read, or a task named like a database reset (`db:reset`, `reset-db`, `drop-database`, `truncate`), is an unknown wrapper.
 
 ### Step 4: Each action gets a tier
 
@@ -226,6 +244,15 @@ The words `prod`, `production`, `prd` and `live` are hints of a protected target
 - helm's context is `--kube-context`, else `HELM_KUBECONTEXT`.
 - A `kubectl config use-context`, `gcloud config set project` or `az account set` earlier in the same command is the target of the later calls that name none.
 
+#### Databases
+
+A database client, ORM or migration tool is judged by the database it reaches as well as by its directory. [config.md](config.md) lists where the database is read from and how `databases:` patterns match.
+
+- The target is `scheme://host:port/name` with no credentials; a sqlite file is `sqlite:PATH`. Prisma's `url` and `directUrl`, and a Rails environment with several databases, give several targets, and each one counts.
+- A database with no host is `localhost`. It is matched like any other host.
+- A sqlite file brings the tier of its directory.
+- Name hints apply to each target and to `RAILS_ENV`, `RACK_ENV`, `DJANGO_SETTINGS_MODULE`, `NODE_ENV`, `--settings`, `--env` and `-e` values.
+
 #### Unknown signals are protected, not absent
 
 Each of these is unknown, and judged as protected:
@@ -235,7 +262,8 @@ Each of these is unknown, and judged as protected:
 - arguments that cannot be resolved to a terraform call that changes infrastructure or state;
 - a `-backend-config` that cannot be resolved before a later call in the directory;
 - a credential runner's unresolved profile;
-- the variables a secrets runner (`doppler`, `op`, `chamber`, `infisical`, `dotenvx`) sets.
+- the variables a secrets runner (`doppler`, `op`, `chamber`, `infisical`, `dotenvx`) sets;
+- the database of a database command, when a host, URL or variable it uses cannot be resolved, when a runner sets its variables, when a `.env` value refers to another variable, or when an earlier step writes a file that names it.
 
 Relative config paths in those variables are resolved against the command's directory.
 
@@ -243,6 +271,7 @@ Relative config paths in those variables are resolved against the command's dire
 
 - **A directory the same command writes.** A terraform call whose directory an earlier step of the same command writes is judged as protected. That covers the configuration, `.terraform`, the lock file or state, and a tree that `git checkout`, `reset`, `merge`, `pull`, `init -from-module` or an extraction rewrites.
 - **Terraform containers.** A container's `-e` variables are the call's environment, and its in-container paths are mapped back through its mounts. `--env-file` makes the tier signals unknown.
+- **Other commands in a container** (`docker run -v $PWD:/w IMAGE sh -c '…'`, `docker exec`) are held to the guard-file and state-file rules only, with their paths mapped the same way.
 
 #### Paths, links and other repositories
 
@@ -402,6 +431,7 @@ The model judge (`judge`) is off by default and can be turned on in the user con
 | routine-replace (a saved plan whose only replaces are routine, step 6) | block | allow | allow |
 | state-surgery | block | ask | ask |
 | cloud-destructive | block | ask | ask |
+| security-weakening (an AWS call that grants an admin policy, opens an admin or database port to the internet, or stops CloudTrail; [limits.md](limits.md) lists the exact calls) | block | allow | allow |
 | guard-tampering | block | block | block |
 | hook-rewrite (git rewrites a repository or session work tree that holds hook files or the repository config) | ask | ask | ask |
 | dynamic | ask | ask | allow* |
@@ -433,12 +463,12 @@ The Source column says what the finding is read from: the plan (its `show -json`
 | Rule | Severity | Source |
 |---|---|---|
 | destroy-count (destroys + replaces > `max_destroy`; protected default 0) | high | plan |
-| stateful-destroyed (types in `rules/aws.json`) | critical | plan |
+| stateful-destroyed (types in `rules/aws.json` and `rules/gcp.json`) | critical | plan |
 | protected-resource (addresses matching `protected_resources` in config, any type; `count` and `for_each` keys are ignored on both sides, so `aws_instance.bastion` covers `aws_instance.bastion[0]` and `module.data` covers `module.data["eu"]`) | critical | plan |
 | code-execution (a provisioner such as local-exec/remote-exec on a resource the plan creates, replaces or destroys, or an `external` data source whose read the plan defers to apply: applying runs code with the user's credentials) | high | plan |
-| stateful-unprotected-create (a database created with no safety net: deletion protection off **and** final snapshot skipped) | high | plan |
-| stateful-create-note (a database created with only one safeguard off, e.g. protection off but a final snapshot kept) | info | plan |
-| protection-removed (deletion protection, final snapshot, retention 0, force_destroy, versioning, PITR, …) | critical | plan |
+| stateful-unprotected-create (a database created with no safety net: deletion protection off or not set **and** final snapshot skipped; a protection known only after apply is not counted as off) | high | plan |
+| stateful-create-note (a database created with only one safeguard off, e.g. protection off or not set but a final snapshot kept) | info | plan |
+| protection-removed (deletion protection, final snapshot, retention 0, force_destroy, versioning, PITR, …; for Google Cloud a removed setting counts only where the provider's default is off) | critical | plan |
 | exposure (0.0.0.0/0 or ::/0, or a split such as 0.0.0.0/1, on admin/DB ports or all ports, default security groups included; public bucket ACL, AllUsers grant, policy or access block, where a policy's `*` principal counts alone or in a list and an empty `Condition` limits nothing; IAM `*`, `svc:*` or `NotAction` allows; admin policy attachments, a role's `managed_policy_arns` and inline policies; a trust policy any principal may assume; `publicly_accessible` databases; on an in-place update, only exposure the update adds) | high | plan |
 | unknown-watched (an attribute the exposure rules check on a created or updated resource, or a protection rule checks on an updated or replaced one, is known only after apply, such as a CIDR from another resource or a computed `deletion_protection`) | high | plan |
 | state-infrastructure (the backend bucket or lock table) | critical | plan |

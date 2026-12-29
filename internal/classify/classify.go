@@ -2,6 +2,7 @@
 package classify
 
 import (
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -26,8 +27,13 @@ const (
 	RoutineReplace   Class = "routine-replace"
 	StateSurgery     Class = "state-surgery"
 	CloudDestructive Class = "cloud-destructive"
-	CredentialAccess Class = "credential-access" // not in the spec table
-	UnknownWrapper   Class = "unknown-wrapper"
+	// SecurityWeakening is a cloud call that deletes nothing but opens an
+	// account up or blinds it: an admin policy granted, an admin or database
+	// port opened to the internet, the audit trail stopped. A protected tier
+	// blocks it; elsewhere it is an ordinary cloud write.
+	SecurityWeakening Class = "security-weakening"
+	CredentialAccess  Class = "credential-access" // not in the spec table
+	UnknownWrapper    Class = "unknown-wrapper"
 	// ComplexShape is a shell command in a protected tier that is not a
 	// plain list or pipeline of known programs (strict shapes).
 	ComplexShape Class = "complex-shape"
@@ -158,6 +164,13 @@ type Action struct {
 	// UnitsUnknown is set when those units cannot be listed before the
 	// command runs (terragrunt stack run generates them).
 	UnitsUnknown bool `json:"-"`
+	// ReadsFile is the SQL file or script a database command was judged
+	// by. When an earlier step of the same command writes it, what is on
+	// disk now is not what runs (Invocations).
+	ReadsFile string `json:"-"`
+	// DB is what a database command says about the database it reaches
+	// (ResolveDatabase).
+	DB *DBTarget `json:"-"`
 }
 
 // Options configure classification.
@@ -179,6 +192,11 @@ type Options struct {
 	// relative path from there with a guard file's name may then be one.
 	UnknownCwd bool
 	Cwd        string
+	// NoDatabases turns the database rules off (coverage.databases: false
+	// in the user or system config): database tools are then judged as any
+	// other program, and package script names are not read for database
+	// resets.
+	NoDatabases bool
 }
 
 // relGuard reports whether rel, written from dir, may be a guard file the
@@ -282,6 +300,24 @@ func Invocations(res *shell.Result, opt Options) []Action {
 		acts := invocation(inv, opt)
 		for i := range acts {
 			a := &acts[i]
+			// A SQL file or script that an earlier step writes: what runs is
+			// not what is on disk now.
+			if f := a.ReadsFile; f != "" && sqlRank(a.Class) < sqlRank(Dynamic) && (slices.Contains(written, writtenUnknown) || writtenAt(written, f)) {
+				a.Class, a.Why = Dynamic, a.Engine+" runs "+f+", which an earlier step of this command writes"
+			}
+			// A file the database target is read from (.env, the Prisma
+			// schema, database.yml) that an earlier step writes: the
+			// database is not the one the file names now.
+			if a.DB != nil {
+				for _, f := range a.DB.Files {
+					if slices.Contains(written, writtenUnknown) || writtenAt(written, f) {
+						d := *a.DB
+						d.Unknown = f + ", which names the database, is written by an earlier step of this command"
+						a.DB = &d
+						break
+					}
+				}
+			}
 			if isEngine(a.Engine) && a.Dir != "" {
 				a.InstalledEarlier, a.InitEarlier = installed[a.Dir], initial[a.Dir]
 			}
@@ -385,6 +421,14 @@ func Invocations(res *shell.Result, opt Options) []Action {
 		if engines, t, ok := selects(inv); ok {
 			for _, e := range engines {
 				retarget[e] = t
+			}
+		}
+	}
+	for _, inv := range res.OnMounts {
+		for _, a := range invocation(inv, opt) {
+			if a.Engine == "file" && (a.Class == Tampering || a.Class == StateSurgery) {
+				a.Why = "in a container, " + a.Why
+				out = append(out, a)
 			}
 		}
 	}
@@ -554,6 +598,11 @@ func invocation(inv shell.Invocation, opt Options) []Action {
 	// writes, removes or extracts) a directory that holds one, is
 	// tampering unless it only reads. This does not depend on knowing how
 	// the program writes.
+	if p := placedGuard(name, args, inv.Dir, opt); p != "" {
+		a := base
+		a.Class, a.Engine, a.Why = Tampering, "file", name+" fills "+p+", which holds or could hold a guard file"
+		return append(out, a)
+	}
 	if p := namesGuard(name, args, inv.Dir, opt); p != "" {
 		a := base
 		a.Class, a.Engine, a.Why = Tampering, "file", name+" names guard file "+p+"; only reading it is allowed"
@@ -588,6 +637,21 @@ func invocation(inv shell.Invocation, opt Options) []Action {
 				a.Class, a.Engine, a.Why = Tampering, "file", name+" writes "+t+", which holds a guard file"
 				return append(out, a)
 			}
+		}
+	}
+	// A database client, ORM or migration tool, directly or through a
+	// runner (npx prisma, bundle exec rails, python manage.py). A runner
+	// the analysis followed into a package.json script is judged by the
+	// script's own commands.
+	if !opt.NoDatabases && (!inv.Followed || dbTools[name]) {
+		if a, ok := databaseActions(base, name, args, inv); ok {
+			return append(out, a)
+		}
+	}
+	// sam, cdk and eksctl delete CloudFormation stacks and what is in them.
+	if !inv.Followed || awsStackTools[name] != "" {
+		if a, ok := awsStackDelete(base, name, args); ok {
+			return append(out, a)
 		}
 	}
 	if e, ok := engines[name]; ok {
@@ -665,7 +729,7 @@ func invocation(inv shell.Invocation, opt Options) []Action {
 				return append(out, a)
 			}
 		}
-		if t := destructiveTarget(args); t != "" {
+		if t := destructiveTarget(args, opt); t != "" {
 			a := base
 			a.Class, a.Why = UnknownWrapper, "wrapper target "+t+" looks destructive and its body is not analyzed"
 			out = append(out, a)
@@ -673,7 +737,7 @@ func invocation(inv shell.Invocation, opt Options) []Action {
 		return out
 	case "make", "gmake":
 		// Reached only when the Makefile or target could not be read.
-		if t := destructiveTarget(args); t != "" {
+		if t := destructiveTarget(args, opt); t != "" {
 			a := base
 			a.Class, a.Why = UnknownWrapper, "make target "+t+" looks destructive and its recipe could not be read"
 			out = append(out, a)
@@ -692,7 +756,7 @@ func invocation(inv shell.Invocation, opt Options) []Action {
 
 	if strings.Contains(inv.Args[0].Text, "/") {
 		// A script we could not read (the analyzer follows readable ones).
-		if t := destructiveTarget([]shell.Word{{Text: shell.ProgName(inv.Args[0].Text), Resolved: true}}); t != "" {
+		if t := destructiveTarget([]shell.Word{{Text: shell.ProgName(inv.Args[0].Text), Resolved: true}}, opt); t != "" {
 			a := base
 			a.Class, a.Why = UnknownWrapper, "script "+inv.Args[0].Text+" looks destructive and could not be read"
 			out = append(out, a)
@@ -701,6 +765,18 @@ func invocation(inv shell.Invocation, opt Options) []Action {
 
 	if a, ok := httpMutation(base, name, args); ok {
 		out = append(out, a)
+	}
+	if name == "git" {
+		// GIT_ICASE_PATHSPECS makes a path also name a file that differs
+		// only in case (TESTDATA names testdata): it is judged as the
+		// option it stands for.
+		v, ok := inv.Env["GIT_ICASE_PATHSPECS"]
+		if !ok {
+			v, ok = os.LookupEnv("GIT_ICASE_PATHSPECS")
+		}
+		if ok && v != "0" && v != "" {
+			args = append([]shell.Word{{Text: "--icase-pathspecs", Resolved: true, Prefix: "--icase-pathspecs"}}, args...)
+		}
 	}
 	out = append(out, fileOps(base, name, args, inv.Dir, opt)...)
 	return out

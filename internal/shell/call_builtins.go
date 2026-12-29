@@ -77,6 +77,9 @@ func (a *analyzer) directoryBuiltin(c *callCtx) (handled bool) {
 			// From a directory the host did not report, a relative cd leads
 			// to a place that is not known.
 			st.dir = ""
+		case st.toHost != nil && (target == "" || strings.HasPrefix(target, "~")):
+			// A home directory in a container is not on the host.
+			st.dir = ""
 		case target == "" || target == "~":
 			st.dir = a.opt.Env["HOME"]
 		case target == "-":
@@ -84,12 +87,17 @@ func (a *analyzer) directoryBuiltin(c *callCtx) (handled bool) {
 		case strings.HasPrefix(target, "~") && !strings.HasPrefix(target, "~/"):
 			// ~- is OLDPWD, ~+ is PWD, ~user another home, ~N the stack.
 			st.dir = ""
-		case !filepath.IsAbs(target) && !dotRelative(target) && a.cdSearches(st):
+		case !filepath.IsAbs(target) && !dotRelative(target) && (a.cdSearches(st) || a.cdSearches(c.cmdSt)):
 			// With CDPATH set, or cdable_vars on, a bare name may go to a
 			// directory elsewhere, or to a variable's value. A CDPATH from
 			// the person's own environment is followed as bash does;
 			// otherwise the directory is unknown.
-			st.dir = a.cdPathDir(st, target)
+			// CDPATH=DIR cd NAME sets it for this cd alone (cmdSt).
+			if d := a.cdPathDir(c.cmdSt, target); d != "" && c.cmdSt.dir == st.dir {
+				st.dir = d
+			} else {
+				st.dir = ""
+			}
 		case st.dir == "" && !filepath.IsAbs(target):
 		default:
 			logical := target
@@ -99,6 +107,9 @@ func (a *analyzer) directoryBuiltin(c *callCtx) (handled bool) {
 			st.dir = a.dirAbs(st, target)
 			if filepath.IsAbs(target) {
 				st.approx = false
+			}
+			if st.toHost != nil && filepath.IsAbs(target) {
+				logical = st.dir // a container's path, mapped to the host's
 			}
 			if !physical && !samePlace(filepath.Clean(logical), st.dir) {
 				// cd follows .. in the text of the path, cd -P (and set -P)
@@ -276,6 +287,13 @@ func (a *analyzer) stateBuiltin(c *callCtx) (handled bool) {
 			}
 		}
 		return
+	case "crontab", "at", "batch", "systemd-run", "launchctl":
+		// A job handed to cron, at, systemd or launchd runs later, outside
+		// any command the hook sees.
+		if why := schedules(bn, rest); why != "" {
+			a.problem(st, c.via, joinWords(c.args), why)
+		}
+		return false
 	case "eval":
 		if !allResolved(rest) {
 			a.problem(st, via, joinWords(args), "eval of text that cannot be resolved statically")
@@ -303,4 +321,34 @@ func (a *analyzer) stateBuiltin(c *callCtx) (handled bool) {
 		return
 	}
 	return false
+}
+
+// schedules says why a command hands work to a scheduler, "" when it only
+// lists or removes jobs.
+func schedules(bn string, rest []Word) string {
+	has := func(flags ...string) bool {
+		for _, w := range rest {
+			for _, f := range flags {
+				if w.Text == f {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	switch bn {
+	case "crontab":
+		if has("-l", "-r") && !has("-e") {
+			return ""
+		}
+	case "at", "batch":
+		if has("-l", "-r", "-d", "-c", "-q") && !has("-f") {
+			return ""
+		}
+	case "launchctl":
+		if !has("load", "bootstrap", "submit", "start", "kickstart", "enable") {
+			return ""
+		}
+	}
+	return bn + " schedules commands that run later, outside this command; they cannot be checked"
 }

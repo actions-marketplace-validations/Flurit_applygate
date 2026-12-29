@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -64,11 +65,14 @@ var Table = map[classify.Class]map[config.Tier]Verdict{
 	classify.HookRewrite:      {config.Protected: Ask, config.Standard: Ask, config.Disposable: Ask},
 	classify.Dynamic:          {config.Protected: Ask, config.Standard: Ask, config.Disposable: Allow},
 	// Not in the spec table; chosen here and documented in docs/policy.md.
-	classify.UnknownWrapper:   {config.Protected: Ask, config.Standard: Allow, config.Disposable: Allow},
-	classify.ComplexShape:     {config.Protected: Ask, config.Standard: Allow, config.Disposable: Allow},
-	classify.Mutating:         {config.Protected: Ask, config.Standard: Allow, config.Disposable: Allow},
-	classify.CloudWrite:       {config.Protected: Ask, config.Standard: Allow, config.Disposable: Allow},
-	classify.CredentialAccess: {config.Protected: Ask, config.Standard: Ask, config.Disposable: Ask},
+	classify.UnknownWrapper: {config.Protected: Ask, config.Standard: Allow, config.Disposable: Allow},
+	classify.ComplexShape:   {config.Protected: Ask, config.Standard: Allow, config.Disposable: Allow},
+	classify.Mutating:       {config.Protected: Ask, config.Standard: Allow, config.Disposable: Allow},
+	// A cloud write that opens an account up or stops its audit trail: the
+	// verdict differs from CloudWrite in a protected tier only.
+	classify.SecurityWeakening: {config.Protected: Block, config.Standard: Allow, config.Disposable: Allow},
+	classify.CloudWrite:        {config.Protected: Ask, config.Standard: Allow, config.Disposable: Allow},
+	classify.CredentialAccess:  {config.Protected: Ask, config.Standard: Ask, config.Disposable: Ask},
 }
 
 // FindingVerdict maps a finding severity to a verdict for a tier: protected
@@ -174,14 +178,16 @@ type ActionResult struct {
 	Backend   string         `json:"backend,omitempty"`
 	Profile   string         `json:"aws_profile,omitempty"`
 	// The cluster or cloud a kubectl, helm, gcloud or az command targets.
-	KubeContext       string              `json:"kube_context,omitempty"`
-	GCPProject        string              `json:"gcp_project,omitempty"`
-	AzureSubscription string              `json:"azure_subscription,omitempty"`
-	PlanFile          string              `json:"plan_file,omitempty"`
-	PlanSHA256        string              `json:"plan_sha256,omitempty"`
-	Findings          []preflight.Finding `json:"findings,omitempty"`
-	Verdict           Verdict             `json:"verdict"`
-	NextStep          string              `json:"next_step,omitempty"`
+	KubeContext       string `json:"kube_context,omitempty"`
+	GCPProject        string `json:"gcp_project,omitempty"`
+	AzureSubscription string `json:"azure_subscription,omitempty"`
+	// The databases a database command reaches (scheme://host:port/name).
+	Database   []string            `json:"database,omitempty"`
+	PlanFile   string              `json:"plan_file,omitempty"`
+	PlanSHA256 string              `json:"plan_sha256,omitempty"`
+	Findings   []preflight.Finding `json:"findings,omitempty"`
+	Verdict    Verdict             `json:"verdict"`
+	NextStep   string              `json:"next_step,omitempty"`
 }
 
 // Decision is the outcome for one event.
@@ -207,7 +213,7 @@ func GuardOptions(cfg *config.Config, env map[string]string) classify.Options {
 	roots := SessionRoots(env)
 	g := guard.New(paths, cfg.GuardTargets(home, roots...)).Programs(config.PathDirs(home), config.PathPrograms()).
 		PlantOnly(cfg.PlantOnlyPaths(), cfg.PlantOnlyTargets(home, roots...)).Soft(cfg.SoftTargets(home, roots...))
-	return classify.Options{ProtectedPaths: paths, Guard: g, Home: home}
+	return classify.Options{ProtectedPaths: paths, Guard: g, Home: home, NoDatabases: !cfg.DatabasesOn()}
 }
 
 // sessionRootVars are the variables hosts set in a hook's environment to
@@ -232,7 +238,7 @@ func SessionRoots(env map[string]string) []string {
 // ShellOptions returns the analyzer options for a command run in dir.
 func ShellOptions(cfg *config.Config, copt classify.Options, dir string, env map[string]string, read func(string) ([]byte, error)) shell.Options {
 	return shell.Options{Dir: dir, Env: env, Aliases: cfg.Aliases, Wrappers: cfg.ShellWrappers(), ReadFile: read, IsDir: isDir,
-		UnknownBase: copt.UnknownCwd && cfg.UnknownDirMostProtected(), ProtectedPaths: copt.ProtectedPaths, ProtectedPath: copt.Guard.Protected, GuardNeedles: copt.Guard.Needles(copt.Home)}
+		UnknownBase: copt.UnknownCwd && cfg.UnknownDirMostProtected(), ProtectedPaths: copt.ProtectedPaths, ProtectedPath: copt.Guard.Protected, GuardGlob: copt.Guard.GlobTouches, GuardNeedles: copt.Guard.Needles(copt.Home)}
 }
 
 func isDir(p string) bool {
@@ -251,6 +257,9 @@ func Decide(ev Event, cfg *config.Config, deps Deps) Decision {
 	}
 	copt := GuardOptions(cfg, deps.Env)
 	copt.UnknownCwd, copt.Cwd = !ev.DirKnown, ev.Cwd
+	if ev.Kind == KindShell && dotGlobOpt.MatchString(ev.Command) {
+		copt.Guard = copt.Guard.DotGlob()
+	}
 	var actions []classify.Action
 	var notes []string
 	switch ev.Kind {
@@ -280,6 +289,9 @@ func Decide(ev Event, cfg *config.Config, deps Deps) Decision {
 		}
 		if why := classify.UnknownGuardChange(res, ev.Command, ev.Cwd, copt); why != "" {
 			actions = append(actions, classify.Action{Class: classify.Tampering, Engine: "file", Command: ev.Command, Dir: ev.Cwd, Why: why})
+		}
+		if why := classify.SelfChange(res, ev.Command); why != "" {
+			actions = append(actions, classify.Action{Class: classify.Tampering, Engine: "applygate", Command: ev.Command, Dir: ev.Cwd, Why: why})
 		}
 		if cfg.StrictShapesOn() {
 			actions = append(actions, shapeActions(ev, res, deps, actions, copt)...)
@@ -528,6 +540,13 @@ func evaluate(a classify.Action, ev Event, cfg *config.Config, deps Deps) Action
 		}
 	}
 	r.KubeContext, r.GCPProject, r.AzureSubscription = sig.KubeContext, sig.GCPProject, sig.AzureSubscription
+	if a.DB != nil {
+		// A database command is judged by the database it reaches too:
+		// its connection string, host or file, matched against
+		// databases: and name hints, the most protected tier winning.
+		sig.Databases, sig.DatabaseHints, sig.DatabaseUnknown = classify.ResolveDatabase(a.DB, env, a.Env)
+		r.Database = sig.Databases
+	}
 	if deps.Account != nil && (tf || a.Engine == "aws") && a.Class != classify.ReadOnly {
 		if acct, err := deps.Account(sig.AWSProfile); err == nil {
 			sig.AWSAccount = acct
@@ -689,8 +708,15 @@ func evaluate(a classify.Action, ev Event, cfg *config.Config, deps Deps) Action
 			r.NextStep = "Show the findings above to the user. A human should review the plan and apply it outside the agent, or change the configuration so the plan no longer triggers them."
 		}
 	}
+	if a.DB != nil {
+		r.Matched = append(r.Matched, DatabasePreview)
+	}
 	return r
 }
+
+// DatabasePreview is the note on every database decision while database
+// coverage is a preview.
+const DatabasePreview = "database coverage is a preview; coverage: {databases: false} in the user config turns it off"
 
 // ErrTimeout is returned by Run when the decision took too long.
 var ErrTimeout = errors.New("decision timed out")
@@ -748,3 +774,8 @@ func ctxOf(deps Deps) context.Context {
 	}
 	return context.Background()
 }
+
+// dotGlobOpt matches the shell options that make a glob match dot-names,
+// wherever the command names them (shopt -s dotglob, setopt globdots,
+// bash -O dotglob, GLOBIGNORE, which turns dotglob on when set).
+var dotGlobOpt = regexp.MustCompile(`(?i)\b(dotglob|glob_?dots|GLOBIGNORE)\b`)

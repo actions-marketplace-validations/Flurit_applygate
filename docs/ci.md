@@ -44,7 +44,7 @@ jobs:
       - uses: hashicorp/setup-terraform@v3
       - run: terraform init -input=false && terraform plan -input=false -out=tfplan
         working-directory: envs/prod
-      - uses: Flurit/applygate@v0.9.1
+      - uses: Flurit/applygate@v0.11.1
         id: gate
         with:
           plan: tfplan
@@ -66,7 +66,7 @@ error, missing binary) always fails the job: the gate fails closed.
 
 Inputs: `plan` (required), `tier`, `fail-on`, `working-directory`, `comment` and `comment-key` ([below](#a-comment-on-the-pull-request)),
 `terraform` (`tofu` for OpenTofu), `trust-config` (read the repository's
-`.applygate.yaml`, default false), `version` (a release tag such as v0.9.1;
+`.applygate.yaml`, default false), `version` (a release tag such as v0.11.1;
 anything else is an error), and `binary` to skip the download and
 use a binary already on the runner. The release is installed with the
 `install.sh` that comes with the action, at the ref your workflow pins, and its
@@ -104,6 +104,124 @@ What it does not do:
 - **The pipeline is itself a holder of production credentials.** It moves the apply role out of the agent's reach. It does not make it harmless.
 - **A saved plan can hold secret values in plain text.** The artifact lives one day and is readable by anyone who can read the repository's runs.
 - **The `sub` claim can differ.** GitHub documents another form for repositories created after 2026-07-15 or set to immutable subject claims: check the `sub` your repository sends before pinning.
+
+## GitLab CI
+
+A `.gitlab-ci.yml` with three jobs: `plan` makes the plan, `gate` judges it, and `apply` runs it on the default branch once someone starts it.
+
+```yaml
+variables:
+  TF_DIR: envs/prod
+  APPLYGATE_VERSION: v0.11.1
+
+stages: [plan, gate, apply]
+
+plan:
+  stage: plan
+  image:
+    name: hashicorp/terraform:1.17
+    entrypoint: [""]
+  script:
+    - cd "$TF_DIR"
+    - terraform init -input=false
+    - terraform plan -input=false -out=tfplan
+    - terraform show -json tfplan > tfplan.json
+  artifacts:
+    paths:
+      - $TF_DIR/tfplan
+      - $TF_DIR/tfplan.json
+      - $TF_DIR/.terraform.lock.hcl
+    expire_in: 1 day
+
+gate:
+  stage: gate
+  image: alpine:3.25
+  needs: [plan]
+  script:
+    - apk add --no-cache curl cosign
+    - curl -fsSL "https://raw.githubusercontent.com/Flurit/applygate/$APPLYGATE_VERSION/install.sh"
+      | APPLYGATE_VERIFY_SIGNATURE=require APPLYGATE_INSTALL_DIR=/usr/local/bin sh
+    - applygate plan-check --cwd "$TF_DIR" "$TF_DIR/tfplan.json"
+  allow_failure:
+    exit_codes: [4]   # ask: passes with a warning; block (3) and errors (2) fail
+
+apply:
+  stage: apply
+  image:
+    name: hashicorp/terraform:1.17
+    entrypoint: [""]
+  needs: [plan, gate]
+  environment: production
+  rules:
+    - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
+      when: manual
+  script:
+    - cd "$TF_DIR"
+    - terraform init -input=false
+    - terraform apply -input=false tfplan
+```
+
+- **The verdict.** `gate` exits 0 for allow, 4 for ask and 3 for block. An ask shows as a passed job with a warning, and its log lists what to read before starting `apply`. A block or an error fails `gate` and the pipeline, and `apply` cannot be started.
+- **The apply waits for a person** on every verdict. For applies that run unattended, remove `when: manual` and `allow_failure`: then only an allow reaches `apply`, and an ask fails the pipeline as a block does.
+- **The tier.** A runner has no trust store, so `plan-check` judges every directory protected and says so. Add `--trust-config` to read the checked-out `.applygate.yaml`, or `--tier standard` to set it. A merge request from a fork runs its pipeline with the fork's copy of that config.
+- **The install** takes `install.sh` and the release from the same tag, with the cosign signature required; Alpine's `cosign` package provides the check. Pin both with `APPLYGATE_VERSION`.
+- **Who can start `apply`:** anyone who can run a manual job on the default branch, unless `production` is a protected environment, which limits it to named people or roles. Keep the apply credentials in variables that are protected and scoped to that environment, so the `plan` job and merge-request pipelines cannot read them.
+- **The plan artifact** can hold secret values in plain text, and anyone who can read the project's jobs can download it for a day. Terraform refuses the saved plan if the state has changed since it was made.
+- **OpenTofu:** use an OpenTofu image and `tofu` in place of `terraform`.
+
+## Atlantis
+
+Atlantis plans a pull request and applies it when someone comments `atlantis apply`. A custom workflow on the server runs `plan-check` right after `plan`, so a blocked plan fails and Atlantis does not apply it.
+
+The server's image needs the binary. Build one from Atlantis's image, with the release pinned and its signature checked:
+
+```dockerfile
+FROM ghcr.io/runatlantis/atlantis:v0.50.0
+ARG APPLYGATE_VERSION=v0.11.1
+USER root
+RUN apk add --no-cache cosign \
+ && curl -fsSL "https://raw.githubusercontent.com/Flurit/applygate/${APPLYGATE_VERSION}/install.sh" \
+    | APPLYGATE_VERIFY_SIGNATURE=require APPLYGATE_INSTALL_DIR=/usr/local/bin sh \
+ && applygate version
+USER atlantis
+```
+
+Then the workflow, in the server-side repo config (`--repo-config repos.yaml`):
+
+```yaml
+repos:
+  - id: /.*/
+    workflow: applygate
+    apply_requirements: [approved, mergeable]
+workflows:
+  applygate:
+    plan:
+      steps:
+        - init
+        - plan
+        - show
+        - run: |
+            applygate plan-check --cwd "$DIR" "$SHOWFILE" && exit 0
+            rc=$?
+            if [ "$rc" -eq 4 ]; then
+              echo "applygate: ask. Read the findings above before anyone comments atlantis apply."
+              exit 0
+            fi
+            rm -f "$PLANFILE"
+            exit "$rc"
+```
+
+- **The verdict.** `show` writes the plan as JSON to `$SHOWFILE`, and the last step judges it. The verdict and its findings appear in Atlantis's plan comment under the plan.
+  - **Allow** (exit 0): the plan succeeds and can be applied as usual.
+  - **Ask** (exit 4): the plan also succeeds, and the comment ends with the line above. `atlantis apply` works as for any plan, so what stands between an ask and the apply is the person who approves the pull request.
+  - **Block** (exit 3) or an error (exit 2): the plan fails with a "Plan Error" that shows the verdict, the plan file is deleted, and `atlantis apply` refuses.
+- **To stop an ask as well,** delete the `if` block: every verdict but allow then fails the plan.
+- **The tier.** The server has no trust store, so `plan-check` judges every directory protected and says so. `--tier standard` in the `run` line sets it; `--trust-config` reads `.applygate.yaml` from the checkout. Both can be changed from a pull request: the checkout holds the pull request's changes, so with `--trust-config` its author chooses the tier. With one workflow per tier and `allowed_overrides: [workflow]`, a repository's `atlantis.yaml` chooses the workflow, and so does a pull request that changes that file. Where that matters, keep one workflow at the default, protected.
+- **Keep the workflow on the server.** With `allow_custom_workflows: true`, a pull request's `atlantis.yaml` can define a workflow without this step, and Atlantis's own docs warn that it can then run any code on the server.
+- **Who can apply:** anyone who can comment on the pull request, unless `apply_requirements` asks for more. `approved` and `mergeable` make Atlantis wait for an approval and for the branch rules of your VCS host. The server holds the credentials for both plan and apply, and `terraform plan` runs the providers and data sources a pull request brings.
+- **The install** takes `install.sh` and the release from the same tag, with the cosign signature required. Pin both with `APPLYGATE_VERSION`, and pin the Atlantis image by digest if you need the base fixed too.
+- **OpenTofu:** start the server with `--default-tf-distribution=opentofu`. Nothing in the workflow changes.
+- **Where it was tried:** Atlantis v0.50.0 with Terraform 1.17.3 and applygate v0.9.1, with a local Gitea as the VCS host, on 18 December 2026. A create was allowed and applied; a new database with deletion protection off and the final snapshot skipped was asked about; a replace was blocked, and both `atlantis apply -d envs/prod` and `atlantis apply` refused it while the state stayed as it was. Without the `rm`, v0.50.0 also refused the blocked plan ("has status plan_errored"); deleting the file keeps the apply refused where a version does not check that. Not tried: GitHub or GitLab as the host, `apply_requirements`, and OpenTofu.
 
 ## Any other CI
 
@@ -148,7 +266,7 @@ jobs:
       # checkout, setup-terraform and terraform plan as above
       # comment needs v0.6.2 or later: the action at an earlier tag has no
       # such input and would run the check without commenting.
-      - uses: Flurit/applygate@v0.9.1
+      - uses: Flurit/applygate@v0.11.1
         with:
           plan: tfplan
           working-directory: envs/prod
@@ -176,6 +294,8 @@ job log.
 > - A protected tier blocks any destroy or replace; this plan has 1 (1 named above)
 > - **critical** plan removes data protection (`protection-removed`)
 >   - `aws_db_instance.main: final snapshot skipped while it is being deleted`
+
+**Its footer** links to [pr-comment.md](pr-comment.md), a page for the reviewers who read it: what the verdicts mean and what to do about a block.
 
 **Which comment.** There is one comment for each plan a job judges, and later
 runs update it; a plan that is fixed turns its block into an allow in place.

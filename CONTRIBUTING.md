@@ -9,7 +9,7 @@ applygate is small on purpose: a shell-aware analyzer, a classifier, preflight c
 - **Never execute scenario commands.** The scenario pack is a corpus of destructive commands. Tests and the replay runner only ever build synthetic hook events; `harness/run.py` runs the guard with an empty `PATH`, a fake `HOME` and no credentials. Keep it that way.
 - **No cloud credentials in tests or fixtures.** Plan fixtures are hand-built or generated from `terraform_data`-only configurations with a local backend.
 - **No model, telemetry or network by default.** The model judge, telemetry and the network checks (`live_identity`, `live_state`) are off until the user config or a person at the terminal turns them on, and stay that way.
-- **Rule lists are data.** Add resource types, protections and admin policies to `internal/plangate/rules/aws.json`, not to Go code.
+- **Rule lists are data.** Add resource types, protections and admin policies to `internal/plangate/rules/aws.json` (Google Cloud: `rules/gcp.json`), not to Go code.
 - **Document what changes.** A change to a verdict or a rule goes in `docs/policy.md`; a new gap or cost goes in `docs/limits.md`, under its topic.
 
 ## Repository layout
@@ -20,7 +20,7 @@ internal/shell/       shell-aware analyzer (parse, resolve, unwrap; refuses what
 internal/classify/    command classes for terraform/tofu/terragrunt, aws, kubectl, agents, guard files
 internal/config/      .applygate.yaml and tier resolution
 internal/preflight/   workspace, backend, stale state, lock-file drift, planfile workspace
-internal/plangate/    plan JSON rules; AWS resource lists in rules/aws.json (data, not code)
+internal/plangate/    plan JSON rules; resource lists in rules/aws.json and rules/gcp.json (data, not code)
 internal/policy/      verdict table and Decide()
 internal/hook/        agent adapters, host capability table, error behavior
 internal/hostinstall/ writing and reading the hook of each agent (hook install, init, the managed install, the doctor's hook checks)
@@ -41,8 +41,8 @@ harness/              scenario pack, fixtures, Go regression test, run.py replay
 docs/                 install, policy, config, limits, hosts (generated), threat model, roadmap; docs/project/ for the release checklist and log
 review/               records: review reports, live-agent tests, host research, trials and the v1 acceptance report
 testdata/             test data shared by more than one package
-plugin/claude-code/   Claude Code plugin: hooks and a launcher that finds or fetches the pinned release
-site/                 project page, published to https://flurit.github.io/applygate/ by .github/workflows/pages.yml
+plugin/claude-code/   Claude Code plugin: hooks, a launcher that finds or fetches the pinned release, and the agent skill (skills/applygate/SKILL.md); also a Codex plugin that carries only the skill (.codex-plugin/, listed in .agents/plugins/marketplace.json)
+site/                 project site: the landing page, and site/build.py, which renders a few docs as pages and writes the sitemap; published to https://flurit.github.io/applygate/ by .github/workflows/pages.yml
 .goreleaser.yaml      release builds: reproducible archives, checksums, cosign signature, SBOMs
 install.sh            installer: verifies the cosign signature (required unless APPLYGATE_VERIFY_SIGNATURE=auto) and the sha256
 ```

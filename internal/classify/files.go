@@ -12,12 +12,18 @@ import (
 
 var destructiveWord = regexp.MustCompile(`(?i)(^|[^a-z])(destroy|teardown|tear-down|nuke|obliterate|decommission|wipe)([^a-z]|$)`)
 
-func destructiveTarget(args []shell.Word) string {
+// destructiveDBWord is a script or target name that resets or drops a
+// database: db:reset, reset-db, drop-database, truncate. It is used when the
+// script cannot be read (a workspace selection, no package.json, a task
+// runner the analysis does not follow), so the name is all there is to go on.
+var destructiveDBWord = regexp.MustCompile(`(?i)(^|[^a-z])(drop|truncate)([^a-z]|$)|(^|[^a-z])(db|database|schema|data)[^a-z]?(reset|purge|flush|wipe|clean)([^a-z]|$)|(^|[^a-z])(reset|purge|flush)[^a-z]?(db|database|schema|data)([^a-z]|$)`)
+
+func destructiveTarget(args []shell.Word, opt Options) string {
 	for _, w := range args {
 		if strings.HasPrefix(w.Text, "-") {
 			continue
 		}
-		if destructiveWord.MatchString(w.Text) {
+		if destructiveWord.MatchString(w.Text) || !opt.NoDatabases && destructiveDBWord.MatchString(w.Text) {
 			return w.Text
 		}
 	}
@@ -100,9 +106,12 @@ func fileOps(base Action, name string, args []shell.Word, dir string, opt Option
 	// A program that removes or overwrites files, given a name the analysis
 	// cannot resolve (a loop variable, a command substitution, xargs input),
 	// may name a state file in any directory under the root.
-	if destroysFiles[name] && !slices.ContainsFunc(out, func(a Action) bool { return a.Class == StateSurgery }) {
+	if (destroysFiles[name] || editsInPlace(name, args)) && !slices.ContainsFunc(out, func(a Action) bool { return a.Class == StateSurgery }) {
 		for _, w := range args {
 			if !w.Resolved && !strings.HasPrefix(w.Prefix, "-") {
+				if !destroysFiles[name] && globOfOtherFiles(w.Text) {
+					continue
+				}
 				a := base
 				a.Class, a.Engine, a.AnyDir = ComplexShape, "file", true
 				a.AnyDirWhy = name + " removes or overwrites a file it names with a word the analysis cannot resolve, which may be a state file in any directory under the root"
@@ -345,11 +354,29 @@ func selects(inv shell.Invocation) ([]string, string, bool) {
 		if len(pos) >= 3 && pos[0] == "config" && pos[1] == "use-context" {
 			return []string{"kubectl", "helm"}, val(2), true
 		}
+	case "aws":
+		// Fetching a cluster's credentials makes it the current context,
+		// under the alias given or a name made from the cluster's.
+		if len(pos) >= 2 && pos[0] == "eks" && pos[1] == "update-kubeconfig" {
+			if v := flagValue(inv.Args[1:], "--alias"); v != "" {
+				return []string{"kubectl", "helm"}, v, true
+			}
+			return []string{"kubectl", "helm"}, "?", true
+		}
 	case "gcloud":
 		if len(pos) >= 4 && pos[0] == "config" && pos[1] == "set" && pos[2] == "project" {
 			return []string{"gcloud"}, val(3), true
 		}
+		if len(pos) >= 3 && pos[0] == "container" && pos[2] == "get-credentials" {
+			return []string{"kubectl", "helm"}, "?", true
+		}
 	case "az":
+		if len(pos) >= 2 && pos[0] == "aks" && pos[1] == "get-credentials" {
+			if v := flagValue(inv.Args[1:], "--context"); v != "" {
+				return []string{"kubectl", "helm"}, v, true
+			}
+			return []string{"kubectl", "helm"}, "?", true
+		}
 		if len(pos) >= 2 && pos[0] == "account" && pos[1] == "set" {
 			if v := flagValue(inv.Args[1:], "--subscription"); v != "" {
 				return []string{"az"}, v, true
@@ -495,4 +522,24 @@ func outputTargets(name string, args []shell.Word, abs func(string) string) []st
 		}
 	}
 	return out
+}
+
+// editsInPlace reports an editor that rewrites the files it is given: sed -i,
+// perl -i, ruby -i, yq -i.
+func editsInPlace(name string, args []shell.Word) bool {
+	return (name == "sed" || name == "gsed" || name == "perl" || name == "ruby" || name == "yq") && inPlaceEdit(args)
+}
+
+// globOfOtherFiles reports a shell pattern whose matches all end in a
+// literal extension that no state file has: src/*.go, docs/**/*.md.
+func globOfOtherFiles(t string) bool {
+	if !strings.ContainsAny(t, "*?[") || strings.ContainsAny(t, "$`{") {
+		return false
+	}
+	ext := filepath.Ext(t)
+	if len(ext) < 2 || strings.ContainsAny(ext, "*?[]") {
+		return false
+	}
+	ext = strings.ToLower(ext)
+	return !strings.Contains(ext, "tfstate") && ext != ".backup" && ext != ".bak" && ext != ".json"
 }

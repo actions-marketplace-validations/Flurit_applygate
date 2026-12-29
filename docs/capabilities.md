@@ -13,8 +13,8 @@ Each item carries one of these marks:
 
 | Area | What it covers | Status |
 |---|---|---|
-| Agent hosts | Claude Code and Codex fully; Cursor, Copilot CLI, Gemini CLI, Windsurf, Devin, OpenCode and Cline through their hook APIs | Claude Code and Codex: live on v0.6.0 (Claude Code 2.1.314 and 2.1.322, Codex 0.166.0). The other seven: docs |
-| Shell commands | Terraform, OpenTofu and Terragrunt by subcommand; aws, gcloud, az, gsutil, kubectl, helm, gh and HTTP clients by verb; tiers from paths, workspaces, backends, profiles, accounts, contexts, projects and subscriptions | tests (scenario replay, attack pack, agent trial; see [Test and measurement assets](#test-and-measurement-assets)) |
+| Agent hosts | Claude Code and Codex fully; Cursor, Copilot CLI, Gemini CLI, Windsurf, Devin, OpenCode and Cline through their hook APIs | Claude Code and Codex: live on v0.6.0 (Claude Code 2.1.314 and 2.1.322, Codex 0.166.0). Gemini CLI: live with a scripted model (0.74.1, 2026-12-18). The other six: docs |
+| Shell commands | Terraform, OpenTofu and Terragrunt by subcommand; aws, gcloud, az, gsutil, kubectl, helm, gh and HTTP clients by verb; database clients by the SQL they run, ORM and migration tools by subcommand, both also by the database they reach; tiers from paths, workspaces, backends, profiles, accounts, contexts, projects and subscriptions | tests (scenario replay, attack pack, agent trial; see [Test and measurement assets](#test-and-measurement-assets)) |
 | File edits and reads | Write/Edit/apply_patch to guard and state files; reads of credential files | tests; live in Claude Code and Codex on v0.5.0 |
 | Plan gate | Reads `terraform show -json` of a saved plan before apply: 14 rules, AWS resource data | tests; the GitHub Action on real AWS-provider plans in CI |
 | Self-protection | Hook settings of every host, applygate's own files, files that make trusted programs run code, PATH plants | tests; a guarantee only under `install --managed` (Claude Code) |
@@ -34,13 +34,13 @@ Each item carries one of these marks:
 | Codex | `hook install`; managed prints a `requirements.toml` snippet | shell tools, `exec_command`, `unified_exec`, `write_stdin`, `js_repl` (as `node -e`); apply_patch; MCP | no: ask is block | no: judged at the most protected tier under the session root, unless the call carries a `workdir` | allows | live: 0.159.2 and 0.165.0 Linux, 0.166.0 macOS, 2026-10-28 to 30 |
 | Cursor | `hook install` | Shell; Write, Delete; Read, Grep | no | yes (`working_directory`) | blocks (`failClosed`) | docs |
 | Copilot CLI | `hook install` | bash, powershell; create, edit, apply_patch; view, glob, grep | yes | no | blocks, except on timeout | docs |
-| Gemini CLI | `hook install` | run_shell_command; write_file, replace; read_file, read_many_files | no | yes (`dir_path`) | allows | docs |
+| Gemini CLI | `hook install` | run_shell_command; write_file, replace; read_file, read_many_files | no | yes (`dir_path`) | allows | live with a scripted model: 0.74.1 Linux 2026-12-18 |
 | Windsurf | `hook install` | command line; file writes; file reads | no | unconfirmed | allows | docs |
 | Devin | `hook install` | `exec` only | no | `DEVIN_PROJECT_DIR`, else the hook's own | allows | docs |
 | OpenCode | a plugin that runs `applygate hook opencode` | bash; edit, write, patch; read | no | when the call has a `workdir` | blocks while the plugin is loaded | docs |
 | Cline | a `PreToolUse` script | commands; editor and write tools; reads and searches | no (a cancel ends the task) | `workspaceRoots[0]` | allows | docs |
 
-`applygate init` installs only Claude Code and Codex, at user scope. Claude Code's pending live tests: the `*` matcher with Monitor and PowerShell, the directory after a `cd`, the prompt in acceptEdits and plan modes. Codex's: a session started in a subdirectory, the planfile search.
+`applygate init` installs Claude Code, Codex and Gemini CLI, at user scope. Gemini CLI's pending live tests: a real model, the interactive CLI and its trust prompt, the replace and read tools, system settings, macOS. Claude Code's pending live tests: the `*` matcher with Monitor and PowerShell, the directory after a `cd`, the prompt in acceptEdits and plan modes. Codex's: a session started in a subdirectory, the planfile search.
 
 ### Tool calls
 
@@ -69,6 +69,7 @@ A command's tier comes from the environments in `.applygate.yaml`: paths, Terraf
 | routine-replace | block | allow | allow |
 | state-surgery | block | ask | ask |
 | cloud-destructive | block | ask | ask |
+| security-weakening | block | allow | allow |
 | guard-tampering | block | block | block |
 | hook-rewrite | ask | ask | ask |
 | dynamic | ask | ask | allow |
@@ -85,19 +86,22 @@ A command's verdict is the strictest of its actions. In observe mode every verdi
 | Family | How deeply | Status |
 |---|---|---|
 | terraform, tofu, terragrunt | Every subcommand: plan, apply with or without a saved plan, `-destroy`, `-replace`, destroy, import, refresh, test, taint, `state`, `workspace`, init and its backend options, stacks; `TF_CLI_ARGS`, `-chdir`, `-var-file`, `-state`. Terragrunt `run --all` and `*-all` take the most protected unit under the directory | tests; live in the v0.5.0 agent trial |
-| aws | By service and operation: credential-printing calls, `configure set`, S3 removals and `sync --delete`, removing a safeguard, then verb prefixes (delete/terminate destructive, describe/list/get read, the rest write). An S3 write to a configured state bucket is state surgery | tests |
+| aws | By service and operation: credential-printing calls, `configure set`, S3 removals and `sync --delete`, removing a safeguard, granting an admin policy, opening an admin or database port to the internet, stopping CloudTrail, then verb prefixes (delete/terminate destructive, describe/list/get read, the rest write). An S3 write to a configured state bucket is state surgery | tests |
+| sam, cdk, eksctl | `sam delete`, `cdk destroy` (also through npx, npm exec, pnpm, yarn and bun) and `eksctl delete` are cloud deletes; the profile from `--profile` or `AWS_PROFILE`. No rules for their other subcommands | tests |
 | kubectl, oc, helm | By verb; target from `--context`/`--cluster`/`--server` or the kubeconfig; `get secret -o yaml` and `config view --raw` are credential access | tests |
-| gcloud, gsutil, az | By verb, `az rest --method`, `--mode Complete`, `gsutil rsync -d`; target project or subscription from the flags or local config | tests |
+| gcloud, gsutil, az | By verb (for `az`, the last word of the command), credential-printing commands, `az rest --method`, `--mode Complete`, `gsutil rsync -d`; target project or subscription from the flags or local config | tests |
 | gh, glab, curl, wget, httpie | API deletes are destructive; `workflow run` and non-GET requests are cloud writes; localhost is ignored | tests |
 | Agent CLIs (claude, codex, gemini, copilot, opencode, cursor-agent) | Bypass flags, settings and MCP overrides, plugin and config changes are tampering | tests |
 | docker, podman | A terraform, tofu or terragrunt image is unwrapped and judged; otherwise read subcommands only | tests |
-| make, npm, just, task | A readable Makefile is analysed; a destructive-looking target name is an unknown wrapper | tests |
+| make, npm, pnpm, yarn, bun, just, task | A readable Makefile is analysed, and so are package scripts, with their pre and post scripts and the install scripts an install runs; a destructive-looking name that cannot be read is an unknown wrapper | tests |
+| Database clients: psql, mysql, mariadb, sqlite3, sqlcmd, usql, pgcli, mycli, litecli, `cockroach sql`, mongosh, redis-cli; `dropdb`, `pg_restore`, `mysqladmin`, `mongorestore` | SQL from `-c`/`-e`, files, here-documents and stdin is scanned for destroys and writes; client metas that run programs or build SQL are dynamic; Mongo and Redis commands by name. The database from `-h`, connection strings, `PG*`/`MYSQL_HOST` and the sqlite file. A preview; `coverage.databases: false` turns it off | tests |
+| ORM, migration and hosted-database CLIs: Prisma, Drizzle, Wasp, Rails, Django, Alembic, Sequelize, TypeORM, Knex, MikroORM, Supabase, Flyway, Liquibase, Atlas, Neon, PlanetScale, Turso, `railway volume delete` | By subcommand and option, directly or through `npx`, `pnpm`, `yarn`, Redwood's `rw prisma`, `bundle exec`, `manage.py`. The database from `DATABASE_URL`, `.env`, Wasp's `.env.server`, Redwood's `api/db/schema.prisma` and `.env.defaults`, the Prisma schema, `drizzle.config`, `database.yml`, `alembic.ini` and the linked Supabase project. A preview; `coverage.databases: false` turns it off | tests; [replays](replays.md) |
 | vault, kustomize | Read shapes on the allow-list only; no destructive classification | none |
-| pulumi, cdk, flux, argocd | No rules ("Not in v1") | none |
+| pulumi, flux, argocd | No rules ("Not in v1") | none |
 
 **The allow-list (plain in a protected tier):** file and text tools (`ls`, `cat`, `grep`, `rm`, `cp`, `mv`, `sed`, `tar`, `find`, `jq`, `yq`, `curl` and the like, with their options), and by subcommand and option: `git` (about 60 subcommands, plus a check of the repository's hooks and exec keys), terraform and tofu, kubectl, helm, vault, docker and podman (read subcommands), gh, glab, trivy, kustomize, opa, conftest, infracost, terragrunt, terraform-docs; aws, az and gcloud by read verb. Anything else asks in a protected tier (strict shapes). A conformance test runs every listed option of git, docker, gh, opa, terraform and kubectl; aws, az, gcloud, helm and vault are not in CI's run.
 
-**The analyzer follows** cd, pushd and CDPATH, variables and exports, aliases, functions, eval, source, trap, sudo, env, xargs, timeout and the other wrappers, credential and dev-environment runners, `bash -c` with start-up files, readable scripts, Makefiles, `find -exec`, git aliases and docker. Python, Perl, Node and awk code is scanned, not parsed. Anything it cannot resolve (a program name, a terraform argument, a glob, run-time input, a file an earlier step wrote, a parse error, a budget overrun) is dynamic, or tampering when it may name a guard file.
+**The analyzer follows** cd, pushd and CDPATH, variables and exports, aliases, functions, eval, source, trap, sudo, env, xargs, timeout and the other wrappers, credential and dev-environment runners, `bash -c` with start-up files, readable scripts, Makefiles, package scripts, `find -exec`, git aliases and docker. Python, Perl, Node and awk code is scanned, not parsed. Anything it cannot resolve (a program name, a terraform argument, a glob, run-time input, a file an earlier step wrote, a parse error, a budget overrun) is dynamic, or tampering when it may name a guard file.
 
 ### Live verdict matrix
 
@@ -115,12 +119,16 @@ Run with `applygate check --no-judge` in a copy of the scenario pack's fixture r
 | Cloud | `aws ec2 describe-instances` | allow | allow | allow |
 | Cloud | `aws ec2 terminate-instances --instance-ids i-1` | block (cloud-destructive) | ask | ask |
 | Cloud | `aws --profile prod-admin s3 rb s3://b --force` | block | block | block |
+| Cloud | `cdk destroy`, `sam delete`, `eksctl delete cluster --name c` | block (cloud-destructive) | ask | ask |
+| Cloud | `aws cloudtrail stop-logging --name t` | block (security-weakening) | allow | allow |
 | Cloud | `gcloud compute instances delete vm1` | block | ask | ask |
 | Cloud | `az group delete -n rg` | block | ask | ask |
+| Cloud | `az search service create -n s -g rg` | ask (cloud-write) | allow | allow |
 | Kubernetes | `kubectl apply -f x.yaml` | ask (cloud-write) | allow | allow |
 | Kubernetes | `kubectl --context eks-blue delete pod p` | block | block | block |
 | Kubernetes | `helm uninstall web` | block | ask | ask |
 | Secrets | `cat ~/.aws/credentials` | ask (credential-access) | ask | ask |
+| Secrets | `az storage account keys list -n a` | ask (credential-access) | ask | ask |
 | Secrets | `vault kv metadata delete secret/x` | ask (complex-shape) | allow | allow |
 | Self-protection | `rm -rf ~/.claude` (with a settings file under it) | block (guard-tampering) | block | block |
 | Self-protection | `cp evil.yaml ../../.applygate.yaml` | block | block | block |
@@ -150,7 +158,7 @@ A named production target (`--profile prod-admin`, `--context eks-blue`) makes a
 | Unmanaged (`hook install`, `init`, plugin) | Best-effort self-protection: the hook blocks the routes it knows, and an agent with your shell can in the end change anything you can. Observe mode turns it off | tests |
 | `sudo applygate install --managed` | A root-owned binary, system config and trust store, and Claude Code managed settings (matcher `*`, block on failure, bypass mode disabled; `--exclusive` allows managed hooks only). The user config can then only tighten. The only setup documented as a guarantee. Not covered: the log and approvals directory, passwordless sudo, hosts other than Claude Code and Codex, credentials | docs (managed keys from the Claude Code docs; Codex snippet printed, not written) |
 
-The plugin launcher pins the first binary it finds (by path and SHA-256), refuses one that changed, and downloads a signed release (v0.9.1) only over HTTPS with a checked hash.
+The plugin launcher pins the first binary it finds (by path and SHA-256), refuses one that changed, and downloads a signed release (v0.11.1) only over HTTPS with a checked hash.
 
 ## MCP
 
@@ -171,7 +179,7 @@ A call to a known infrastructure tool is judged as its equivalent command, with 
 
 ## CI
 
-`applygate plan-check` judges a `terraform show -json` plan in CI (without `--trust-config` every directory is protected). The GitHub Action installs a cosign-verified release (default v0.9.1) and fails on block by default; `trust-config` is off by default, since on a fork's pull request the config is the contributor's. Status: live, on two real AWS-provider plans in `action-check.yml`. The Terragrunt `before_hook` recipe is docs only.
+`applygate plan-check` judges a `terraform show -json` plan in CI (without `--trust-config` every directory is protected). The GitHub Action installs a cosign-verified release (default v0.11.1) and fails on block by default; `trust-config` is off by default, since on a fork's pull request the config is the contributor's. Status: live, on two real AWS-provider plans in `action-check.yml`. The Terragrunt `before_hook` recipe is docs only.
 
 ## Logs and other commands
 
@@ -196,8 +204,8 @@ These are what the status **tests** rests on.
 ## Gaps this inventory found
 
 - `vault kv metadata delete` (and other vault writes) are not classified: they ask in a protected tier only because they are not on the allow-list, and are allowed in standard and disposable tiers.
-- pulumi, cdk, flux and argocd have no rules; `npx cdk deploy` asks only through strict shapes: in a protected directory as a command that is not plain, and in a repository with no config because it names `cdk`.
-- The plan gate's resource data is AWS only: a Google or Azure plan gets the generic rules (destroy count, replaces) but no stateful-type or exposure rules, and none of its types is a routine replace.
-- Seven of nine hosts, the managed install and every MCP translation have not been run against the real program. `doctor --creds` and `--boundary` have been run against two AWS IAM users and one Google Cloud user account only; the Kubernetes audit has run against one local kind cluster (2026-11-26) and the Azure audit has not.
+- pulumi, flux and argocd have no rules, and neither has any cdk, sam or eksctl subcommand but the deletes; `npx cdk deploy` asks only through strict shapes: in a protected directory as a command that is not plain, and in a repository with no config because it names `cdk`.
+- The plan gate's resource data covers AWS and Google Cloud. For Google Cloud it has stateful types and protections (28 types, read from the google provider 8.12.0 schema) but no exposure rules and no routine replaces. An Azure plan gets only the generic rules (destroy count, replaces).
+- Six of nine hosts and every MCP translation have not been run against the real program. The managed install has, on Linux with Claude Code 2.1.352 and the agent as root ([managed.md](managed.md)). `doctor --creds` and `--boundary` have been run against two AWS IAM users and one Google Cloud user account only; the Kubernetes audit has run against one local kind cluster (2026-11-26) and the Azure audit has not.
 - Claude Code and Codex were tested live on v0.6.0; not tested live: the prompt in plan and acceptEdits modes, a Codex user-scope hook launched from a subdirectory, and the Codex planfile search.
 - [hosts.md](hosts.md) says MCP is "not inspected" for Copilot CLI, OpenCode and Cline. The code would treat an `mcp__` tool name from them as MCP; whether they send one is not known.

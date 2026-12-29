@@ -148,6 +148,11 @@ type Result struct {
 	// Notes explain constructs that were examined and found harmless, such
 	// as an interpreter body that mentions a tool but can only edit files.
 	Notes []string
+	// OnMounts are the other commands run in a container whose words may name
+	// host files, through a mount. They are not invocations on this machine:
+	// only the rules for guard files and state files apply to them. Paths are
+	// the host's, and a word that names nothing on the host is empty.
+	OnMounts []Invocation
 }
 
 // Options control resolution.
@@ -178,6 +183,9 @@ type Options struct {
 	// classify package's matcher); the files an interpreter body writes are
 	// resolved against its directory and checked with it.
 	ProtectedPath func(string) bool
+	// GuardGlob reports whether an absolute glob could match a guard file;
+	// a pattern an interpreter body holds as a string is checked with it.
+	GuardGlob func(string) bool
 }
 
 const maxFileSize = 512 << 10
@@ -257,6 +265,9 @@ type state struct {
 	// changes what a child sees).
 	allexport bool
 	proc      map[string]string
+	// toHost maps an absolute path of a container to the host path mounted
+	// there; nil outside a container.
+	toHost func(string) (string, bool)
 }
 
 // isExp reports whether a child process sees the variable k.
@@ -774,6 +785,11 @@ func (a *analyzer) declare(name string, st *state, local bool) {
 }
 
 func (a *analyzer) assign(as *syntax.Assign, st *state, via []string, depth int) {
+	if st.allexport {
+		// set -a: a variable assigned while it is on stays exported after
+		// set +a, as in bash.
+		st.exported[as.Name.Value] = true
+	}
 	if as.Array != nil || as.Index != nil {
 		st.vars[as.Name.Value] = value{}
 		a.substitutionsIn(as, st, via, depth)
@@ -1219,6 +1235,10 @@ func (a *analyzer) dirAbs(st *state, p string) string {
 }
 
 func (a *analyzer) abs(st *state, p string) string {
+	if st.toHost != nil && filepath.IsAbs(p) {
+		hp, _ := st.toHost(p) // "" when the path is not on the host
+		return hp
+	}
 	if filepath.IsAbs(p) || st.dir == "" {
 		return PhysicalJoin("", p)
 	}

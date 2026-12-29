@@ -65,8 +65,12 @@ func (a *analyzer) toolRunner(c *callCtx) (handled bool) {
 		}
 		record()
 		return
+	case "npm", "pnpm", "yarn", "bun":
+		if a.pkgScript(args, cmdSt, st, via, depth) {
+			return
+		}
 	case "docker", "podman", "nerdctl":
-		a.container(args, redirs, cmdSt, st, via, depth)
+		a.container(args, redirs, cmdSt, st, via, depth, in)
 		record()
 		return
 	}

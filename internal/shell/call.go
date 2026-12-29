@@ -56,7 +56,7 @@ func (a *analyzer) call(args []Word, redirs []Redir, cmdSt, st *state, via []str
 	for j := n0; j < len(a.res.Invocations); j++ {
 		inv := &a.res.Invocations[j]
 		if len(inv.Via) > len(via) {
-			if l := inv.Via[len(via)]; (!strings.Contains(l, "(unrecognized wrapper)") || strings.Contains(l, "(runner)")) && !strings.HasPrefix(l, "alias ") && !strings.HasPrefix(l, "function ") {
+			if l := inv.Via[len(via)]; (!strings.Contains(l, "(unrecognized wrapper)") || strings.Contains(l, "(runner)")) && !strings.HasPrefix(l, "alias ") && !strings.HasSuffix(l, partlyFollowed) && !strings.HasPrefix(l, "function ") {
 				followed = true
 			}
 		} else if own < 0 && len(inv.Args) == len(args) && len(inv.Args) > 0 && inv.Args[0].Text == args[0].Text && len(inv.Via) == len(via) {
@@ -563,6 +563,13 @@ var TierEnv = []string{"TF_WORKSPACE", "TF_CLI_ARGS", "AWS_PROFILE", "AWS_DEFAUL
 	"AWS_SHARED_CREDENTIALS_FILE", "AWS_ROLE_ARN", "KUBECONFIG", "HELM_KUBECONTEXT", "CLOUDSDK_CONFIG", "CLOUDSDK_CORE_PROJECT",
 	"CLOUDSDK_ACTIVE_CONFIG_NAME", "AZURE_CONFIG_DIR", "AZURE_SUBSCRIPTION_ID", "ARM_SUBSCRIPTION_ID", "GOOGLE_PROJECT",
 	"GOOGLE_CLOUD_PROJECT", "TG_WORKING_DIR", "TERRAGRUNT_WORKING_DIR"}
+
+// DatabaseEnv are the environment variables that select the database a
+// tool reaches. A runner that sets variables the hook cannot read (a
+// secrets runner, direnv, mise) makes them unknown.
+var DatabaseEnv = []string{"DATABASE_URL", "DIRECT_URL", "PGHOST", "PGHOSTADDR", "PGPORT", "PGDATABASE", "PGSERVICE", "MYSQL_HOST",
+	"MYSQL_TCP_PORT", "SQLCMDSERVER", "SQLCMDDBNAME", "COCKROACH_URL", "FLYWAY_URL", "LIQUIBASE_COMMAND_URL", "RAILS_ENV",
+	"RACK_ENV", "DJANGO_SETTINGS_MODULE", "NODE_ENV"}
 
 // presentWord marks a word that is there but resolves to nothing, so that
 // it is not taken for an absent one.
